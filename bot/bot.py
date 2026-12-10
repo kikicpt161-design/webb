@@ -44,8 +44,13 @@ from database import (
     deduct_user_balance,
     seed_default_products_if_empty,
     claim_stock_for_bot,
+    reserve_stock_for_order,
+    release_reserved_stock,
+    expire_stale_reservations,
+    audit,
+    recent_audit,
 )
-from preorder import DAILY_LIMIT, remaining_quota, allocate_preorders, buy_preorder, next_delivery
+from preorder import DAILY_LIMIT, remaining_quota, allocate_preorders, buy_preorder, next_delivery, preorder_activity_since
 from store_reports import orders_page, payments_page, restock_page, restock_needs
 from parser import _clean_field_token, _extract_stock_pairs, parse_stock_flexible
 from payinaja import PayinajaClient, extract_qris_info
@@ -1057,6 +1062,8 @@ async def fulfill_paid_order(order_id: str, bal_before: int | None = None, bal_a
         order_id=order_id,
         qty=order["qty"],
         variant_id=order["variant_id"],
+        # QRIS purchase: unit sudah ditahan sejak QR dibuat (#4).
+        from_reserved=(order["payment_method"] == "qris"),
     )
 
     prod_name = prod["name"] if prod else f"Produk #{order['product_id']}"
@@ -1159,22 +1166,35 @@ async def poll_payment_task(order_id: str, trx_id: str, chat_id: int, is_deposit
             if status in {"failed", "expired", "cancelled"}:
                 await delete_qr_message(order_id, fallback_chat_id=chat_id)
                 with get_db() as conn:
-                    conn.execute("UPDATE orders SET status = 'expired' WHERE order_id = ?", (order_id,))
+                    changed = conn.execute(
+                        "UPDATE orders SET status = 'expired' WHERE order_id = ? AND status = 'pending'",
+                        (order_id,),
+                    ).rowcount
+                if changed:
+                    release_reserved_stock(order_id)  # #4: kembalikan unit yang ditahan
                 await bot.send_message(chat_id, f"❌ Pembayaran <code>{order_id}</code> gagal atau kedaluwarsa.", parse_mode="HTML")
                 return
 
         with get_db() as conn:
             row = conn.execute("SELECT status FROM orders WHERE order_id = ?", (order_id,)).fetchone()
             if row and row["status"] == "pending":
-                conn.execute("UPDATE orders SET status = 'expired' WHERE order_id = ?", (order_id,))
+                changed = conn.execute(
+                    "UPDATE orders SET status = 'expired' WHERE order_id = ? AND status = 'pending'",
+                    (order_id,),
+                ).rowcount
+        if changed:
+            release_reserved_stock(order_id)  # #4: reservasi kadaluarsa -> available
+            try:
                 if trx_id:
                     await payinaja.cancel_transaction(trx_id)
-                await delete_qr_message(order_id, fallback_chat_id=chat_id)
-                await bot.send_message(
-                    chat_id,
-                    f"⌛ Waktu pembayaran <code>{order_id}</code> ({ORDER_TIMEOUT_MINUTES} menit) telah habis.",
-                    parse_mode="HTML",
-                )
+            except Exception:
+                pass
+            await delete_qr_message(order_id, fallback_chat_id=chat_id)
+            await bot.send_message(
+                chat_id,
+                f"⌛ Waktu pembayaran <code>{order_id}</code> ({ORDER_TIMEOUT_MINUTES} menit) telah habis.",
+                parse_mode="HTML",
+            )
     except asyncio.CancelledError:
         pass
     except Exception as e:
@@ -2638,9 +2658,20 @@ async def cb_order_buy(callback: CallbackQuery, approval_id: int | None = None):
     uniq_code = generate_unique_code_1_100()
     total_amount = base_amount + uniq_code
 
+    # #4: tahan unit stok sejak QR dibuat supaya tidak terjual dua kali.
+    if not reserve_stock_for_order(prod_id, order_id, qty=qty, variant_id=var_id):
+        restore_unused_approval(approval_id)
+        await callback.answer("Stok baru saja habis saat tagihan dibuat. Buka katalog lagi.", show_alert=True)
+        return
+
     await callback.answer("Membuat QRIS...")
-    res = await payinaja.create_qris(amount=total_amount, reference_id=order_id, customer_name=customer_name)
+    try:
+        res = await payinaja.create_qris(amount=total_amount, reference_id=order_id, customer_name=customer_name)
+    except Exception:
+        release_reserved_stock(order_id)
+        raise
     if not res.get("ok"):
+        release_reserved_stock(order_id)
         restore_unused_approval(approval_id)
         logger.error("Payinaja create_qris gagal: %s", res)
         detail = res.get("message") or res.get("error") or str(res)
@@ -2658,9 +2689,9 @@ async def cb_order_buy(callback: CallbackQuery, approval_id: int | None = None):
             """
             INSERT INTO orders (
                 order_id, trx_id, user_id, username, full_name,
-                product_id, variant_id, qty, unit_price, amount, unique_code, payment_method, status, qr_string, qr_url
+                product_id, variant_id, qty, unit_price, amount, unique_code, payment_method, status, qr_string, qr_url, expires_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'qris', 'pending', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'qris', 'pending', ?, ?, datetime('now', ?))
             """,
             (
                 order_id,
@@ -2676,6 +2707,7 @@ async def cb_order_buy(callback: CallbackQuery, approval_id: int | None = None):
                 uniq_code,
                 info["qr_string"],
                 info["qr_url"],
+                f"+{ORDER_TIMEOUT_MINUTES} minutes",
             ),
         )
 
