@@ -156,6 +156,16 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
+            -- #7 Audit log: jejak tindakan admin/dashboard untuk penelusuran.
+            CREATE TABLE IF NOT EXISTS admin_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                detail TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_created ON admin_audit_log(created_at);
+
             CREATE INDEX IF NOT EXISTS idx_stock_order ON stock_items(order_id);
             CREATE INDEX IF NOT EXISTS idx_stock_avail
             ON stock_items (product_id, variant_id, status);
@@ -170,10 +180,16 @@ def init_db():
             ("orders", "po_retry_at", "TEXT DEFAULT NULL"),
             ("orders", "unit_price", "INTEGER DEFAULT 0"),
             ("orders", "payment_method", "TEXT DEFAULT 'qris'"),
+            # #4 Reservasi stok QRIS: unit ditahan sejak QR dibuat.
+            ("orders", "expires_at", "TEXT DEFAULT NULL"),
         ]
         for tbl, col, typedef in migrations:
             if not _column_exists(conn, tbl, col):
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {typedef};")
+
+        # Sekali saja saat upgrade: anggap unit 'reserved' lama sebagai 'sold'
+        # (bot versi sebelumnya tidak pernah menulis status reserved).
+        conn.execute("UPDATE stock_items SET status='sold' WHERE status='reserved';")
 
         # Snapshot eligibility once at upgrade. Later top-ups only credit the wallet.
         if not conn.in_transaction:
@@ -296,33 +312,54 @@ def deduct_user_balance(user_id: int, amount: int) -> tuple[bool, int, int]:
         conn.close()
 
 
-def claim_stock_for_bot(product_id: int, order_id: str, qty: int = 1, variant_id: int | None = None) -> list[dict]:
+def claim_stock_for_bot(product_id: int, order_id: str, qty: int = 1, variant_id: int | None = None,
+                        from_reserved: bool = False) -> list[dict]:
+    """Alokasikan unit stok untuk pesanan.
+
+    from_reserved=True dipakai jalur QRIS: unit sudah ditahan ('reserved')
+    atas nama order_id sejak QR dibuat, tinggal diubah menjadi 'sold'.
+    Jika reservasi tidak lengkap (mis. bot sempat mati), sisa unit diambil
+    dari stok 'available' secara atomik.
+    """
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("BEGIN IMMEDIATE;")
-        if variant_id is None:
+        rows = []
+        if from_reserved:
             rows = conn.execute(
                 """
                 SELECT id, raw_data, parsed_json FROM stock_items
-                WHERE product_id = ? AND variant_id IS NULL AND status = 'available'
+                WHERE order_id = ? AND product_id = ? AND status = 'reserved'
                 ORDER BY id ASC LIMIT ?
                 """,
-                (product_id, qty),
+                (order_id, product_id, qty),
             ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT id, raw_data, parsed_json FROM stock_items
-                WHERE product_id = ? AND variant_id = ? AND status = 'available'
-                ORDER BY id ASC LIMIT ?
-                """,
-                (product_id, variant_id, qty),
-            ).fetchall()
-
         if len(rows) < qty:
-            conn.rollback()
-            return []
+            need = qty - len(rows)
+            have = [r["id"] for r in rows]
+            if variant_id is None:
+                extra = conn.execute(
+                    """
+                    SELECT id, raw_data, parsed_json FROM stock_items
+                    WHERE product_id = ? AND variant_id IS NULL AND status = 'available'
+                    ORDER BY id ASC LIMIT ?
+                    """,
+                    (product_id, need),
+                ).fetchall()
+            else:
+                extra = conn.execute(
+                    """
+                    SELECT id, raw_data, parsed_json FROM stock_items
+                    WHERE product_id = ? AND variant_id = ? AND status = 'available'
+                    ORDER BY id ASC LIMIT ?
+                    """,
+                    (product_id, variant_id, need),
+                ).fetchall()
+            if len(extra) < need:
+                conn.rollback()
+                return []
+            rows = list(rows) + list(extra)
 
         ids = [r["id"] for r in rows]
         placeholders = ",".join("?" for _ in ids)
@@ -345,6 +382,138 @@ def claim_stock_for_bot(product_id: int, order_id: str, qty: int = 1, variant_id
         raise
     finally:
         conn.close()
+
+
+# =============================================================================
+# #4 Reservasi stok untuk tagihan QRIS
+# =============================================================================
+
+def reserve_stock_for_order(product_id: int, order_id: str, qty: int = 1,
+                            variant_id: int | None = None) -> bool:
+    """Tahan `qty` unit 'available' menjadi 'reserved' milik order_id (atomik).
+
+    Mengembalikan True jika seluruh unit berhasil ditahan, False jika stok
+    tidak cukup (tidak ada sebagian yang tertahan).
+    """
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        if variant_id is None:
+            rows = conn.execute(
+                """
+                SELECT id FROM stock_items
+                WHERE product_id = ? AND variant_id IS NULL AND status = 'available'
+                ORDER BY id ASC LIMIT ?
+                """,
+                (product_id, qty),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id FROM stock_items
+                WHERE product_id = ? AND variant_id = ? AND status = 'available'
+                ORDER BY id ASC LIMIT ?
+                """,
+                (product_id, variant_id, qty),
+            ).fetchall()
+        if len(rows) < qty:
+            conn.rollback()
+            return False
+        ids = [r["id"] for r in rows]
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(
+            f"UPDATE stock_items SET status='reserved', order_id=? WHERE id IN ({placeholders})",
+            [order_id, *ids],
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def release_reserved_stock(order_id: str) -> int:
+    """Kembalikan semua unit 'reserved' milik order_id ke 'available'."""
+    with get_db() as conn:
+        cur = conn.execute(
+            "UPDATE stock_items SET status='available', order_id=NULL WHERE order_id=? AND status='reserved'",
+            (order_id,),
+        )
+        return cur.rowcount
+
+
+def expire_stale_reservations(ttl_minutes: int = 15) -> list[str]:
+    """Tugas rekonsiliasi (#4 + #5): tutup tagihan QRIS purchase yang lewat batas waktu.
+
+    - Unit 'reserved' dikembalikan ke 'available'.
+    - Order 'pending'/'creating' ditandai 'expired' dan daftar ID-nya
+      dikembalikan supaya caller bisa membatalkan trx di gateway & memberi tahu pembeli.
+    Batas waktu dibaca dari kolom orders.expires_at bila ada, jika tidak dari
+    created_at + ttl_minutes.
+    """
+    expired_ids: list[str] = []
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        rows = conn.execute(
+            """
+            SELECT order_id FROM orders
+            WHERE payment_method = 'qris' AND status IN ('pending', 'creating')
+              AND COALESCE(expires_at, datetime(created_at, ?)) <= strftime('%Y-%m-%d %H:%M:%S','now')
+            """,
+            (f"+{int(ttl_minutes)} minutes",),
+        ).fetchall()
+        for row in rows:
+            oid = row["order_id"]
+            conn.execute(
+                "UPDATE stock_items SET status='available', order_id=NULL WHERE order_id=? AND status='reserved'",
+                (oid,),
+            )
+            changed = conn.execute(
+                "UPDATE orders SET status='expired' WHERE order_id=? AND status IN ('pending','creating')",
+                (oid,),
+            ).rowcount
+            if changed:
+                expired_ids.append(oid)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return expired_ids
+
+
+# =============================================================================
+# #7 Audit log admin
+# =============================================================================
+
+def audit(actor: str, action: str, detail: str = "") -> None:
+    """Catat tindakan admin/dashboard. Tidak boleh menggangu alur utama."""
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO admin_audit_log (actor, action, detail) VALUES (?, ?, ?)",
+                (str(actor)[:64], str(action)[:120], str(detail)[:500]),
+            )
+    except Exception:
+        pass
+
+
+def recent_audit(limit: int = 20) -> list[dict]:
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT actor, action, detail, datetime(created_at, '+7 hours') AS wib
+            FROM admin_audit_log ORDER BY id DESC LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def build_backup_zip_and_json() -> tuple[bytes, str, dict]:

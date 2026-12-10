@@ -12,13 +12,16 @@ from pathlib import Path
 
 from aiohttp import web
 from parser import parse_stock_flexible
-from database import get_db
+from database import get_db, audit
 from preorder import allocate_preorders
 from store_reports import restock_needs, product_name, rupiah, STATUS
 
 PORT = int(os.getenv("RAFKY_ADMIN_PORT", "8766"))
 BASE = f"http://127.0.0.1:{PORT}"
 STYLE = Path(__file__).with_name("admin_web.css")
+
+# Status order yang masih "hidup" untuk perhitungan stok cadangan (reserved).
+LIVE_PURCHASE_STATUSES = ("pending", "creating")
 
 
 def credential():
@@ -48,6 +51,7 @@ def set_password():
     credential()
     with get_db() as c:
         c.execute("INSERT OR REPLACE INTO web_admin_password VALUES(1,?,?)",(salt,digest))
+    audit("web-admin", "set_password", "Password dashboard diganti")
     print("Password admin tersimpan. Buka dashboard untuk masuk.")
 
 
@@ -133,11 +137,13 @@ def create_app():
                 token = secrets.token_urlsafe(32)
                 sessions.clear()
                 sessions[token] = (time.time()+8*3600,secrets.token_urlsafe(24),cred["salt"])
+                audit("web-admin", "login", "Login dashboard berhasil")
                 response = web.HTTPSeeOther("/session-check")
                 response.set_cookie("rafky_admin",token,httponly=True,samesite="Strict",max_age=28800,path="/")
                 raise response
             if valid_form and cred:
                 failed_attempts.append(now)
+                audit("web-admin", "login_failed", f"Percobaan login gagal #{len(failed_attempts)}")
             reason = "Password belum cocok." if valid_form else "Formulir lama telah berakhir. Gunakan formulir baru di bawah."
             error = f'<p role="alert">{reason}</p>'
         challenge = secrets.token_urlsafe(24)
@@ -160,6 +166,7 @@ def create_app():
     @routes.post("/logout")
     async def logout(request):
         sessions.pop(request.cookies["rafky_admin"],None)
+        audit("web-admin", "logout", "Sesi dashboard ditutup")
         response=web.HTTPSeeOther("/login")
         response.del_cookie("rafky_admin")
         raise response
@@ -169,9 +176,11 @@ def create_app():
         with get_db() as c:
             active=c.execute("SELECT COUNT(*) FROM products WHERE is_active=1").fetchone()[0]
             available=c.execute("SELECT COUNT(*) FROM stock_items s JOIN products p ON p.id=s.product_id WHERE p.is_active=1 AND s.status='available'").fetchone()[0]
+            reserved=c.execute("SELECT COUNT(*) FROM stock_items WHERE status='reserved'").fetchone()[0]
             waiting=c.execute("SELECT COUNT(*) FROM orders WHERE status IN ('po_wait','po_ready')").fetchone()[0]
         metrics="".join(f"<article><span>{label}</span><strong>{n}</strong></article>" for label,n in
-                        [("Produk aktif",active),("Unit tersedia",available),("PO dalam proses",waiting)])
+                        [("Produk aktif",active),("Unit tersedia",available),
+                         ("Unit dipesan QRIS",f"{reserved} ditahan"),("PO dalam proses",waiting)])
         shortages=[(h(product_name(r)),r["ordered"],r["assigned"],f'<b>{r["missing"]} unit</b>') for r in restock_needs()]
         body=f'<div class="metrics">{metrics}</div><div class="bar"><h2>Kebutuhan restok</h2><a href="/products">Kelola stok</a></div>'+table(["Produk","Dipesan","Disiapkan","Kekurangan"],shortages,"Semua kebutuhan stok PO terpenuhi.")
         return page("Ringkasan toko",body,"/",request["csrf"])
@@ -252,6 +261,11 @@ def create_app():
                 raise web.HTTPNotFound()
             units = c.execute("""SELECT id FROM stock_items WHERE product_id=? AND variant_id IS ?
                 AND status='available' AND order_id IS NULL ORDER BY id""",(pid,vid)).fetchall()
+            reserved_now = c.execute("""SELECT COUNT(*) FROM stock_items s
+                WHERE s.product_id=? AND s.variant_id IS ? AND s.status='reserved'
+                AND EXISTS (SELECT 1 FROM orders o WHERE o.order_id=s.order_id
+                            AND o.payment_method='qris' AND o.status IN ('pending','creating'))""",
+                (pid,vid)).fetchone()[0]
             labels = {f"Unit #{r['id']}": r["id"] for r in units}
             preview = "\n".join(labels)
             version = hashlib.sha256(preview.encode()).hexdigest()
@@ -306,6 +320,15 @@ def create_app():
                         result = "deleted=1"
                     if form["action"] == "edit-stock":
                         result = f"removed={len(removed)}"
+                    # #7 Audit: catat perubahan penting dashboard.
+                    if form["action"] == "price":
+                        audit("web-admin", "ubah_harga", f"produk #{pid} varian {vid or 0} -> Rp {price}")
+                    elif form["action"] == "stock":
+                        audit("web-admin", "tambah_stok", f"produk #{pid} varian {vid or 0} +{inserted} unit")
+                    elif form["action"] == "edit-stock":
+                        audit("web-admin", "hapus_stok_massal", f"produk #{pid} varian {vid or 0} -{len(removed)} unit")
+                    elif form["action"] == "delete":
+                        audit("web-admin", "hapus_unit", f"produk #{pid} unit #{stock_id}")
                     c.commit()
                     raise web.HTTPSeeOther(request.path+"?"+result)
         notice=error
@@ -327,7 +350,7 @@ def create_app():
                   '<p>Hapus baris unit yang ingin dikeluarkan, lalu simpan daftar.</p><button>Simpan daftar stok</button></form>') if editing else (
                   f'<label>Preview stok tersimpan<textarea rows="7" readonly>{preview}</textarea></label>')
         body = f'''<a href="/products">Daftar produk</a><p role="status">{h(notice)}</p>
-            <div class="edit-layout"><section><div class="stock-heading"><h2>Stok tersedia · {len(units)} unit</h2>
+            <div class="edit-layout"><section><div class="stock-heading"><h2>Stok tersedia · {len(units)} unit{f' · {reserved_now} ditahan pembeli QRIS' if reserved_now else ''}</h2>
             <a class="mode" href="{mode_link}">{mode}</a></div>{editor}</section>
             <section><form method="post">{csrf}<input type="hidden" name="action" value="stock">
             <label>Tambah stok<textarea name="stock" rows="4" placeholder="Satu kode penukaran atau unit demo per baris" required></textarea></label>

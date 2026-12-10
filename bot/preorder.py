@@ -49,7 +49,12 @@ def buy_preorder(order_id, user_id, username, full_name, product_id, variant_id,
 
 
 def allocate_preorders(conn, product_id, variant_id):
-    """Called inside the stock import transaction before units become visible."""
+    """Called inside the stock import transaction before units become visible.
+
+    Unit yang sedang 'reserved' milik tagihan QRIS aktif dilewati; begitu
+    reservasi kedaluwarsa unit kembali 'available' dan menyusul di siklus
+    restok berikutnya (po_wait tetap menunggu sampai kuota lengkap).
+    """
     orders = conn.execute("""
         SELECT order_id, qty FROM orders WHERE product_id=? AND variant_id IS ?
         AND status='po_wait' ORDER BY id
@@ -86,3 +91,24 @@ def next_delivery():
         if order:
             conn.execute("UPDATE orders SET po_retry_at=datetime('now','+5 minutes') WHERE id=?", (order["id"],))
         return order
+
+
+def preorder_activity_since(since_utc_str):
+    """Ringkasan aktivitas PO sejak waktu UTC (dipakai audit & laporan)."""
+    with get_db() as conn:
+        created = conn.execute(
+            "SELECT COUNT(*) c, COALESCE(SUM(qty),0) q, COALESCE(SUM(amount),0) a "
+            "FROM orders WHERE order_id LIKE 'PO-%' AND created_at>=?",
+            (since_utc_str,),
+        ).fetchone()
+        delivered = conn.execute(
+            "SELECT COUNT(*) c FROM orders WHERE order_id LIKE 'PO-%' "
+            "AND status='delivered' AND paid_at>=?",
+            (since_utc_str,),
+        ).fetchone()
+    return {
+        "created": int(created["c"] or 0),
+        "units": int(created["q"] or 0),
+        "amount": int(created["a"] or 0),
+        "delivered": int(delivered["c"] or 0),
+    }
